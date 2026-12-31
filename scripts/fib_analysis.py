@@ -25,11 +25,23 @@ WINDOWS = [("3M", 63), ("1Y", None)]
 RETRACE_RATIOS = [0.236, 0.382, 0.5, 0.618, 0.786]
 EXT_RATIOS = [1.0, 1.272, 1.618, 2.0, 2.618]
 
-RETRACE_COLORS = {0.236: "#94a3b8", 0.382: "#38bdf8", 0.5: "#f59e0b", 0.618: "#ef4444", 0.786: "#a855f7"}
-EXT_COLORS = {1.0: "#059669", 1.272: "#10b981", 1.618: "#0d9488", 2.0: "#0284c7", 2.618: "#4f46e5"}
+RETRACE_COLORS = {
+    0.236: "#94a3b8",
+    0.382: "#38bdf8",
+    0.5: "#f59e0b",
+    0.618: "#ef4444",
+    0.786: "#a855f7",
+}
+EXT_COLORS = {
+    1.0: "#059669",
+    1.272: "#10b981",
+    1.618: "#0d9488",
+    2.0: "#0284c7",
+    2.618: "#4f46e5",
+}
 
 ALERT_THRESHOLD_PCT = 0.8       # 收盤距關鍵位 ±0.8% 內列入警示
-CONFLUENCE_THRESHOLD_PCT = 1.0  # 3M 與 1Y 價位差距 < 1.0% 視為共振區
+CONFLUENCE_THRESHOLD_PCT = 1.0  # 3M 與 1Y 價位差距 <= 1.0% 視為共振區
 
 
 def get_scalar(val) -> float:
@@ -38,6 +50,41 @@ def get_scalar(val) -> float:
 
 def sanitize_filename(symbol: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", symbol)
+
+
+def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    if isinstance(df.columns, pd.MultiIndex):
+        df = df.copy()
+        df.columns = df.columns.get_level_values(0)
+    return df.dropna(subset=["Close"])
+
+
+def fetch_history(symbol: str) -> pd.DataFrame:
+    start_date = (dt.date.today() - dt.timedelta(days=600)).isoformat()
+    df = yf.download(
+        symbol,
+        start=start_date,
+        interval="1d",
+        auto_adjust=True,
+        progress=False,
+        threads=False,
+    )
+    df = normalize_df(df)
+    if not df.empty:
+        return df
+
+    # 備援重試：改用 1y 週期再抓一次
+    fallback = yf.download(
+        symbol,
+        period="1y",
+        interval="1d",
+        auto_adjust=True,
+        progress=False,
+        threads=False,
+    )
+    return normalize_df(fallback)
 
 
 def calc_rsi(closes: pd.Series, period: int = 14) -> float | None:
@@ -144,10 +191,22 @@ def draw_mode_panel(ax, df_sub, levels: dict, nearest_mode: dict, title: str, mo
     for r, lvl in level_map.items():
         color = color_map.get(r, "#64748b")
         ax.axhline(lvl, color=color, linestyle=linestyle, linewidth=1.1, alpha=0.88)
-        ax.text(df_sub.index[-1], lvl, f" {fmt_label(r)} ({lvl:,.0f})", color=color, fontsize=8, va="center", ha="left")
+        ax.text(
+            df_sub.index[-1],
+            lvl,
+            f" {fmt_label(r)} ({lvl:,.0f})",
+            color=color,
+            fontsize=8,
+            va="center",
+            ha="left",
+        )
 
     ax.axhline(nearest_mode["level"], color="#dc2626", linestyle="-", linewidth=1.5, alpha=0.55)
-    ax.set_title(f"{title} | Nearest: {nearest_mode['label']} ({nearest_mode['diff_pct']:+.2f}%)", fontsize=10, fontweight="bold")
+    ax.set_title(
+        f"{title} | Nearest: {nearest_mode['label']} ({nearest_mode['diff_pct']:+.2f}%)",
+        fontsize=10,
+        fontweight="bold",
+    )
     ax.grid(True, linestyle="--", alpha=0.25)
     ax.tick_params(axis="x", labelsize=8, rotation=20)
     ax.tick_params(axis="y", labelsize=8)
@@ -158,9 +217,9 @@ def draw_mode_panel(ax, df_sub, levels: dict, nearest_mode: dict, title: str, mo
     ax.set_ylim(y_min - pad, y_max + pad)
 
 
-def save_separated_charts(item: dict, df: pd.DataFrame, window_data: dict, charts_dir: str) -> dict:
+def save_separated_charts(item: dict, df_1y: pd.DataFrame, window_data: dict, charts_dir: str) -> dict:
     safe_sym = sanitize_filename(item["symbol"])
-    close = get_scalar(df["Close"].iloc[-1])
+    close = get_scalar(df_1y["Close"].iloc[-1])
     saved = {}
     for mode, mode_title, filename in [
         ("retrace", "Retracement", f"{safe_sym}_retrace.png"),
@@ -169,12 +228,15 @@ def save_separated_charts(item: dict, df: pd.DataFrame, window_data: dict, chart
         fig, axes = plt.subplots(1, 2, figsize=(16, 7), sharex=False)
         fig.subplots_adjust(right=0.88, wspace=0.28)
         for ax, (label, trading_days) in zip(axes, WINDOWS):
-            sub_df = df.tail(trading_days) if trading_days else df
+            sub_df = df_1y.tail(trading_days) if trading_days else df_1y
             nearest_mode = find_nearest_level(close, window_data[label], mode=mode)
-            draw_mode_panel(ax, sub_df, window_data[label], nearest_mode, f"{item['symbol']} ({label})", mode)
+            draw_mode_panel(
+                ax, sub_df, window_data[label], nearest_mode, f"{item['symbol']} ({label})", mode
+            )
         axes[1].margins(x=0.05)
         fig.suptitle(f"{item['symbol']} 3M / 1Y Fibonacci {mode_title}", fontsize=13, fontweight="bold")
-        fig.savefig(os.path.join(charts_dir, filename), dpi=150, bbox_inches="tight")
+        out_png = os.path.join(charts_dir, filename)
+        fig.savefig(out_png, dpi=150, bbox_inches="tight")
         plt.close(fig)
         saved[mode] = filename
     return saved
@@ -193,9 +255,9 @@ def format_ma_bias_line(ma_info: dict, rsi: float | None) -> str:
 
 
 def analyze_index(item: dict, today: str, charts_dir: str) -> tuple[str, list[str], list[str]]:
-    # 抓 1y6mo 確保 200MA 與 RSI(14) 有足夠暖機 K 線，3M / 1Y 仍以尾段資料計算
-    df = yf.download(item["symbol"], period="1y6mo", interval="1d", auto_adjust=True, progress=False)
+    df = fetch_history(item["symbol"])
     if df.empty:
+        print(f"[WARN] Failed to fetch data for {item['symbol']}")
         msg = f"### [{item['name']}]({item['url']}) (`{item['symbol']}`)\n- 無法取得資料\n"
         return msg, [], []
 
@@ -240,7 +302,9 @@ def analyze_index(item: dict, today: str, charts_dir: str) -> tuple[str, list[st
             tags.append(f"3M最近 {n3['diff_pct']:+.2f}%")
         if n1["kind"] == "回撤" and n1["label"] == lbl:
             tags.append(f"1Y最近 {n1['diff_pct']:+.2f}%")
-        lines.append(f"| 回撤支撐 | {lbl} | `{w3['retrace'][r]:,.2f}` | `{w1['retrace'][r]:,.2f}` | {' / '.join(tags)} |")
+        lines.append(
+            f"| 回撤支撐 | {lbl} | `{w3['retrace'][r]:,.2f}` | `{w1['retrace'][r]:,.2f}` | {' / '.join(tags)} |"
+        )
     for r in EXT_RATIOS:
         lbl = f"{r:.3f}"
         tags = []
@@ -248,8 +312,11 @@ def analyze_index(item: dict, today: str, charts_dir: str) -> tuple[str, list[st
             tags.append(f"3M最近 {n3['diff_pct']:+.2f}%")
         if n1["kind"] == "擴張" and n1["label"] == lbl:
             tags.append(f"1Y最近 {n1['diff_pct']:+.2f}%")
-        lines.append(f"| 擴張目標 | {lbl} | `{w3['ext'][r]:,.2f}` | `{w1['ext'][r]:,.2f}` | {' / '.join(tags)} |")
+        lines.append(
+            f"| 擴張目標 | {lbl} | `{w3['ext'][r]:,.2f}` | `{w1['ext'][r]:,.2f}` | {' / '.join(tags)} |"
+        )
 
+    print(f"[OK] {item['symbol']} close={close:,.2f}, rows={len(df)}")
     return "\n".join(lines) + "\n", alerts, confluences
 
 
@@ -277,7 +344,7 @@ def main():
     else:
         header.append("- 今日無指數落在關鍵位 ±0.8% 警示區內")
 
-    header.extend(["", f"## 共振區摘要（3M × 1Y 價差 ≤ {CONFLUENCE_THRESHOLD_PCT:.1f}%）"])
+    header.extend(["", f"## 共振區摘要（3M × 1Y 價差 <= {CONFLUENCE_THRESHOLD_PCT:.1f}%）"])
     if all_confluences:
         header.extend(all_confluences[:12])
     else:
@@ -290,7 +357,6 @@ def main():
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(report_md)
 
-    # 同步覆蓋 README.md 作為最新日報首頁（修正相對圖片路徑）
     readme_md = report_md.replace("](charts/", "](reports/charts/")
     with open("README.md", "w", encoding="utf-8") as f:
         f.write(readme_md)
