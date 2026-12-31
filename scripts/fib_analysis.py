@@ -378,4 +378,94 @@ def analyze_index(
         lbl = f"{r*100:.1f}%"
         tags = []
         if n3["kind"] == "回撤" and n3["label"] == lbl:
-            tags.append(f"3M最近 {n3['diff_
+            tags.append(f"3M最近 {n3['diff_pct']:+.2f}%")
+        if n1["kind"] == "回撤" and n1["label"] == lbl:
+            tags.append(f"1Y最近 {n1['diff_pct']:+.2f}%")
+        lines.append(
+            f"| 回撤支撐 | {lbl} | `{w3['retrace'][r]:,.2f}` | `{w1['retrace'][r]:,.2f}` | {' / '.join(tags)} |"
+        )
+    for r in EXT_RATIOS:
+        lbl = f"{r:.3f}"
+        tags = []
+        if n3["kind"] == "擴張" and n3["label"] == lbl:
+            tags.append(f"3M最近 {n3['diff_pct']:+.2f}%")
+        if n1["kind"] == "擴張" and n1["label"] == lbl:
+            tags.append(f"1Y最近 {n1['diff_pct']:+.2f}%")
+        lines.append(
+            f"| 擴張目標 | {lbl} | `{w3['ext'][r]:,.2f}` | `{w1['ext'][r]:,.2f}` | {' / '.join(tags)} |"
+        )
+
+    print(f"[OK] {item['symbol']} date={last_date} close={close:,.2f}, rows={len(df)}")
+    return "\n".join(lines) + "\n", alerts, confluences, close, closes
+
+
+def main():
+    today = dt.date.today().isoformat()
+    charts_dir = os.path.join("reports", "charts", today)
+    os.makedirs(charts_dir, exist_ok=True)
+
+    all_alerts = []
+    all_confluences = []
+    body_sections = []
+    sp500_close = None
+    valid_count = 0
+    closes_map: dict[str, pd.Series] = {}
+
+    for item in INDICES:
+        sec, alerts, confluences, close_val, closes_s = analyze_index(
+            item, today=today, charts_dir=charts_dir
+        )
+        body_sections.append(sec)
+        all_alerts.extend(alerts)
+        all_confluences.extend(confluences)
+        if close_val is not None:
+            valid_count += 1
+            if closes_s is not None:
+                closes_map[item["symbol"]] = closes_s
+            if item["symbol"] == "^GSPC":
+                sp500_close = close_val
+
+    macro_md, macro_alerts = build_macro_and_vix_section(sp500_close=sp500_close)
+    rel_md, rel_alerts = build_relative_strength_section(closes_map)
+    all_alerts.extend(macro_alerts)
+    all_alerts.extend(rel_alerts)
+
+    header = [
+        f"# 全球四大指數費波那契日報（{today}）\n",
+        f"## 今日重點警示（距離關鍵位 ±{ALERT_THRESHOLD_PCT:.1f}%）",
+    ]
+    if all_alerts:
+        header.extend(all_alerts)
+    else:
+        header.append("- 今日無指數落在關鍵位 ±0.8% 警示區內")
+
+    header.extend(["", f"## 共振區摘要（3M × 1Y 價差 <= {CONFLUENCE_THRESHOLD_PCT:.1f}%）"])
+    if all_confluences:
+        header.extend(all_confluences[:12])
+    else:
+        header.append("- 今日無明顯短長線共振區")
+
+    header.append("\n---\n")
+    report_md = (
+        "\n".join(header)
+        + macro_md
+        + ("\n" + rel_md if rel_md else "")
+        + "\n---\n\n"
+        + "\n".join(body_sections)
+    )
+
+    out_path = os.path.join("reports", f"{today}.md")
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(report_md)
+
+    if valid_count >= MIN_VALID_INDICES:
+        readme_md = report_md.replace("](charts/", "](reports/charts/")
+        with open("README.md", "w", encoding="utf-8") as f:
+            f.write(readme_md)
+        print(f"Saved {out_path} and updated README.md (valid={valid_count})")
+    else:
+        print(f"[SKIP] Saved {out_path}, but skipped README.md update (valid={valid_count} < {MIN_VALID_INDICES})")
+
+
+if __name__ == "__main__":
+    main()
