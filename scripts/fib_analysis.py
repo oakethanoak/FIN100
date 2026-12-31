@@ -43,6 +43,7 @@ EXT_COLORS = {
 
 ALERT_THRESHOLD_PCT = 0.8       # 收盤距關鍵位 ±0.8% 內列入警示
 CONFLUENCE_THRESHOLD_PCT = 1.0  # 3M 與 1Y 價位差距 <= 1.0% 視為共振區
+MIN_VALID_INDICES = 2           # 至少成功抓取 2 檔才覆蓋 README.md
 
 
 def get_scalar(val) -> float:
@@ -263,6 +264,7 @@ def analyze_index(item: dict, today: str, charts_dir: str) -> tuple[str, list[st
 
     closes = df["Close"].squeeze().dropna()
     close = float(closes.iloc[-1])
+    last_date = pd.Timestamp(closes.index[-1]).strftime("%Y-%m-%d")
 
     df_1y = df.tail(252)
     window_data = {
@@ -284,7 +286,7 @@ def analyze_index(item: dict, today: str, charts_dir: str) -> tuple[str, list[st
 
     lines = [
         f"### [{item['name']}]({item['url']}) (`{item['symbol']}`)",
-        f"- **最新收盤**：`{close:,.2f}`｜**均線乖離與動能**：{format_ma_bias_line(ma_info, rsi)}",
+        f"- **最新收盤**：`{close:,.2f}`（資料日 `{last_date}`）｜**均線乖離與動能**：{format_ma_bias_line(ma_info, rsi)}",
         f"- **3M 波段**：高 `{w3['high']:,.2f}` / 低 `{w3['low']:,.2f}`｜最近位：**{n3['kind']} {n3['label']}**（`{n3['level']:,.2f}`，{n3['direction']} `{abs(n3['diff_pct']):.2f}%`）",
         f"- **1Y 波段**：高 `{w1['high']:,.2f}` / 低 `{w1['low']:,.2f}`｜最近位：**{n1['kind']} {n1['label']}**（`{n1['level']:,.2f}`，{n1['direction']} `{abs(n1['diff_pct']):.2f}%`）",
         "",
@@ -316,7 +318,7 @@ def analyze_index(item: dict, today: str, charts_dir: str) -> tuple[str, list[st
             f"| 擴張目標 | {lbl} | `{w3['ext'][r]:,.2f}` | `{w1['ext'][r]:,.2f}` | {' / '.join(tags)} |"
         )
 
-    print(f"[OK] {item['symbol']} close={close:,.2f}, rows={len(df)}")
+    print(f"[OK] {item['symbol']} date={last_date} close={close:,.2f}, rows={len(df)}")
     return "\n".join(lines) + "\n", alerts, confluences, close
 
 
@@ -329,6 +331,7 @@ def main():
     all_confluences = []
     body_sections = []
     sp500_close = None
+    valid_count = 0
 
     for item in INDICES:
         sec, alerts, confluences, close_val = analyze_index(
@@ -337,8 +340,10 @@ def main():
         body_sections.append(sec)
         all_alerts.extend(alerts)
         all_confluences.extend(confluences)
-        if item["symbol"] == "^GSPC" and close_val is not None:
-            sp500_close = close_val
+        if close_val is not None:
+            valid_count += 1
+            if item["symbol"] == "^GSPC":
+                sp500_close = close_val
 
     macro_md, macro_alerts = build_macro_and_vix_section(sp500_close=sp500_close)
     all_alerts.extend(macro_alerts)
@@ -370,11 +375,13 @@ def main():
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(report_md)
 
-    readme_md = report_md.replace("](charts/", "](reports/charts/")
-    with open("README.md", "w", encoding="utf-8") as f:
-        f.write(readme_md)
-
-    print(f"Saved {out_path} and updated README.md")
+    if valid_count >= MIN_VALID_INDICES:
+        readme_md = report_md.replace("](charts/", "](reports/charts/")
+        with open("README.md", "w", encoding="utf-8") as f:
+            f.write(readme_md)
+        print(f"Saved {out_path} and updated README.md (valid={valid_count})")
+    else:
+        print(f"[SKIP] Saved {out_path}, but skipped README.md update (valid={valid_count} < {MIN_VALID_INDICES})")
 
 
 if __name__ == "__main__":
