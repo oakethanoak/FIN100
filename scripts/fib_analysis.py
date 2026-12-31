@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import yfinance as yf
+from macro_vix import build_macro_and_vix_section
 
 plt.rcParams["font.sans-serif"] = [
     "Microsoft JhengHei",
@@ -75,7 +76,6 @@ def fetch_history(symbol: str) -> pd.DataFrame:
     if not df.empty:
         return df
 
-    # 備援重試：改用 1y 週期再抓一次
     fallback = yf.download(
         symbol,
         period="1y",
@@ -254,12 +254,12 @@ def format_ma_bias_line(ma_info: dict, rsi: float | None) -> str:
     return " / ".join(parts) + f"｜{rsi_str}"
 
 
-def analyze_index(item: dict, today: str, charts_dir: str) -> tuple[str, list[str], list[str]]:
+def analyze_index(item: dict, today: str, charts_dir: str) -> tuple[str, list[str], list[str], float | None]:
     df = fetch_history(item["symbol"])
     if df.empty:
         print(f"[WARN] Failed to fetch data for {item['symbol']}")
         msg = f"### [{item['name']}]({item['url']}) (`{item['symbol']}`)\n- 無法取得資料\n"
-        return msg, [], []
+        return msg, [], [], None
 
     closes = df["Close"].squeeze().dropna()
     close = float(closes.iloc[-1])
@@ -317,7 +317,7 @@ def analyze_index(item: dict, today: str, charts_dir: str) -> tuple[str, list[st
         )
 
     print(f"[OK] {item['symbol']} close={close:,.2f}, rows={len(df)}")
-    return "\n".join(lines) + "\n", alerts, confluences
+    return "\n".join(lines) + "\n", alerts, confluences, close
 
 
 def main():
@@ -328,12 +328,20 @@ def main():
     all_alerts = []
     all_confluences = []
     body_sections = []
+    sp500_close = None
 
     for item in INDICES:
-        sec, alerts, confluences = analyze_index(item, today=today, charts_dir=charts_dir)
+        sec, alerts, confluences, close_val = analyze_index(
+            item, today=today, charts_dir=charts_dir
+        )
         body_sections.append(sec)
         all_alerts.extend(alerts)
         all_confluences.extend(confluences)
+        if item["symbol"] == "^GSPC" and close_val is not None:
+            sp500_close = close_val
+
+    macro_md, macro_alerts = build_macro_and_vix_section(sp500_close=sp500_close)
+    all_alerts.extend(macro_alerts)
 
     header = [
         f"# 全球四大指數費波那契日報（{today}）\n",
@@ -351,7 +359,12 @@ def main():
         header.append("- 今日無明顯短長線共振區")
 
     header.append("\n---\n")
-    report_md = "\n".join(header) + "\n".join(body_sections)
+    report_md = (
+        "\n".join(header)
+        + macro_md
+        + "\n---\n\n"
+        + "\n".join(body_sections)
+    )
 
     out_path = os.path.join("reports", f"{today}.md")
     with open(out_path, "w", encoding="utf-8") as f:
