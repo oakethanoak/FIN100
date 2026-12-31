@@ -43,6 +43,7 @@ EXT_COLORS = {
 
 ALERT_THRESHOLD_PCT = 0.8       # 收盤距關鍵位 ±0.8% 內列入警示
 CONFLUENCE_THRESHOLD_PCT = 1.0  # 3M 與 1Y 價位差距 <= 1.0% 視為共振區
+CONFLUENCE_TOP_N = 3            # 每個指數的「回撤支撐」與「擴張目標」各取前 3 筆
 MIN_VALID_INDICES = 2           # 至少成功抓取 2 檔才覆蓋 README.md
 REL_DIVERGENCE_PCT = -3.0       # 相對強弱 20 日跌幅達此門檻且大盤近 20 日高檔時警示
 
@@ -164,25 +165,154 @@ def find_alerts(name: str, close: float, w3: dict, w1: dict) -> list[str]:
     return alerts
 
 
-def find_confluences(name: str, w3: dict, w1: dict) -> list[str]:
-    zones = []
+def _format_zone_brief(zone: dict) -> str:
+    return (
+        f"`{zone['low']:,.2f}–{zone['high']:,.2f}` "
+        f"(3M {zone['k3']} {zone['lbl3']} × 1Y {zone['lbl1']}, 價差 `{zone['gap_pct']:.2f}%`)"
+    )
+
+
+def analyze_confluence_sandwich(name: str, close: float, w3: dict, w1: dict, top_n: int = CONFLUENCE_TOP_N) -> dict:
+    """
+    先收集全部符合門檻的 3M × 1Y 共振區（排除雙邊擴張 1.000 假共振），
+    計算現價正位於哪個區間內、夾在哪一層地板與天花板之間，
+    再各自依價差排序取前 top_n 筆輸出明細。
+    """
     l3 = collect_all_levels(w3, mode="all")
     l1 = collect_all_levels(w1, mode="all")
+
+    all_zones = []
+    retrace_zones = []
+    ext_zones = []
+
     for k3, lbl3, v3 in l3:
         for k1, lbl1, v1 in l1:
+            if k3 == "擴張" and lbl3 == "1.000" and k1 == "擴張" and lbl1 == "1.000":
+                continue
+
             mid = (v3 + v1) / 2
             gap_pct = abs(v3 - v1) / mid * 100 if mid else 999.0
-            if gap_pct <= CONFLUENCE_THRESHOLD_PCT:
-                zones.append(
-                    f"- **{name}**｜3M {k3} {lbl3} (`{v3:,.2f}`) × 1Y {k1} {lbl1} (`{v1:,.2f}`)｜價差 **`{gap_pct:.2f}%`**"
-                )
-    return zones
+            if gap_pct > CONFLUENCE_THRESHOLD_PCT:
+                continue
+
+            zone = {
+                "low": min(v3, v1),
+                "high": max(v3, v1),
+                "mid": mid,
+                "gap_pct": gap_pct,
+                "k3": k3,
+                "lbl3": lbl3,
+                "v3": v3,
+                "k1": k1,
+                "lbl1": lbl1,
+                "v1": v1,
+                "is_retrace": (k3 == "回撤" and k1 == "回撤"),
+            }
+            all_zones.append(zone)
+            if zone["is_retrace"]:
+                retrace_zones.append(zone)
+            else:
+                ext_zones.append(zone)
+
+    inside = [z for z in all_zones if z["low"] <= close <= z["high"]]
+    below = [z for z in all_zones if z["high"] < close]
+    above = [z for z in all_zones if z["low"] > close]
+
+    floor_z = max(below, key=lambda z: z["high"]) if below else None
+    ceiling_z = min(above, key=lambda z: z["low"]) if above else None
+
+    # 總覽表用精簡欄位
+    if inside:
+        in_z = inside[0]
+        state_str = f"📍 區間內 `{in_z['low']:,.2f}–{in_z['high']:,.2f}`"
+    elif floor_z and ceiling_z:
+        state_str = "夾層中"
+    elif floor_z:
+        state_str = "高於最上層共振"
+    elif ceiling_z:
+        state_str = "低於最下層共振"
+    else:
+        state_str = "無共振帶"
+
+    floor_str = f"`{floor_z['low']:,.2f}–{floor_z['high']:,.2f}`" if floor_z else "—"
+    ceiling_str = f"`{ceiling_z['low']:,.2f}–{ceiling_z['high']:,.2f}`" if ceiling_z else "—"
+    if floor_z and ceiling_z and close:
+        span_pct = ((ceiling_z["low"] - floor_z["high"]) / close) * 100
+        span_str = f"`{span_pct:.2f}%`"
+    else:
+        span_str = "—"
+
+    summary_row = (
+        f"| {name} | `{close:,.2f}` | {state_str} | {floor_str} | {ceiling_str} | {span_str} |"
+    )
+
+    # 詳細區塊
+    if not all_zones:
+        return {"summary_row": summary_row, "markdown": None}
+
+    parts = []
+    if inside:
+        inside_txt = "、".join(_format_zone_brief(z) for z in inside[:2])
+        parts.append(f"📍 **正位於共振帶內**：{inside_txt}")
+
+    if floor_z and ceiling_z:
+        dn_pct = ((close - floor_z["high"]) / close) * 100 if close else 0.0
+        up_pct = ((ceiling_z["low"] - close) / close) * 100 if close else 0.0
+        span_pct = ((ceiling_z["low"] - floor_z["high"]) / close) * 100 if close else 0.0
+        parts.append(
+            f"地板 {_format_zone_brief(floor_z)}（下緣 `-{dn_pct:.2f}%`）"
+            f" ← **[現價 `{close:,.2f}`，夾層寬 `{span_pct:.2f}%`]** → "
+            f"天花板 {_format_zone_brief(ceiling_z)}（上緣 `+{up_pct:.2f}%`）"
+        )
+    elif floor_z:
+        dn_pct = ((close - floor_z["high"]) / close) * 100 if close else 0.0
+        parts.append(
+            f"地板 {_format_zone_brief(floor_z)}（下緣 `-{dn_pct:.2f}%`） ← **[現價 `{close:,.2f}`]** → 上方無共振帶"
+        )
+    elif ceiling_z:
+        up_pct = ((ceiling_z["low"] - close) / close) * 100 if close else 0.0
+        parts.append(
+            f"下方無共振帶 ← **[現價 `{close:,.2f}`]** → 天花板 {_format_zone_brief(ceiling_z)}（上緣 `+{up_pct:.2f}%`）"
+        )
+
+    lines = [
+        f"### {name}（現價 `{close:,.2f}`）",
+        "- **現價夾層定位**：" + " ｜ ".join(parts),
+    ]
+
+    retrace_zones.sort(key=lambda z: z["gap_pct"])
+    ext_zones.sort(key=lambda z: z["gap_pct"])
+
+    if retrace_zones:
+        lines.append("- **回撤支撐（3M × 1Y）**")
+        for z in retrace_zones[:top_n]:
+            if close > z["high"]:
+                pos = f"現價下方（距 `{((close - z['mid']) / z['mid']) * 100:+.2f}%`）"
+            elif close < z["low"]:
+                pos = f"現價上方（距 `{((close - z['mid']) / z['mid']) * 100:+.2f}%`）"
+            else:
+                pos = "📍 **現價位於區間內**"
+            lines.append(
+                f"  - 3M {z['k3']} {z['lbl3']} (`{z['v3']:,.2f}`) × 1Y {z['k1']} {z['lbl1']} (`{z['v1']:,.2f}`)｜價差 **`{z['gap_pct']:.2f}%`**｜{pos}"
+            )
+
+    if ext_zones:
+        lines.append("- **擴張目標（3M × 1Y）**")
+        for z in ext_zones[:top_n]:
+            if close > z["high"]:
+                pos = f"現價下方（距 `{((close - z['mid']) / z['mid']) * 100:+.2f}%`）"
+            elif close < z["low"]:
+                pos = f"現價上方（距 `{((close - z['mid']) / z['mid']) * 100:+.2f}%`）"
+            else:
+                pos = "📍 **現價位於區間內**"
+            lines.append(
+                f"  - 3M {z['k3']} {z['lbl3']} (`{z['v3']:,.2f}`) × 1Y {z['k1']} {z['lbl1']} (`{z['v1']:,.2f}`)｜價差 **`{z['gap_pct']:.2f}%`**｜{pos}"
+            )
+
+    return {"summary_row": summary_row, "markdown": "\n".join(lines)}
 
 
 def build_relative_strength_section(closes_map: dict[str, pd.Series]) -> tuple[str, list[str]]:
-    """
-    計算 ^SOX / ^GSPC 與 ^IXIC / ^GSPC 相對強弱、20 日變化率與背離警示。
-    """
     base_sym = "^GSPC"
     if base_sym not in closes_map or len(closes_map[base_sym]) < 25:
         return "", []
@@ -332,12 +462,16 @@ def format_ma_bias_line(ma_info: dict, rsi: float | None) -> str:
 
 def analyze_index(
     item: dict, today: str, charts_dir: str
-) -> tuple[str, list[str], list[str], float | None, pd.Series | None]:
+) -> tuple[str, list[str], dict, float | None, pd.Series | None]:
     df = fetch_history(item["symbol"])
     if df.empty:
         print(f"[WARN] Failed to fetch data for {item['symbol']}")
         msg = f"### [{item['name']}]({item['url']}) (`{item['symbol']}`)\n- 無法取得資料\n"
-        return msg, [], [], None, None
+        empty_conf = {
+            "summary_row": f"| {item['name']} | N/A | 資料不足 | — | — | — |",
+            "markdown": None,
+        }
+        return msg, [], empty_conf, None, None
 
     closes = df["Close"].squeeze().dropna()
     close = float(closes.iloc[-1])
@@ -355,7 +489,9 @@ def analyze_index(
     rsi = calc_rsi(closes, period=14)
 
     alerts = find_alerts(item["name"], close, w3, w1)
-    confluences = find_confluences(item["name"], w3, w1)
+    confluence_info = analyze_confluence_sandwich(
+        item["name"], close, w3, w1, top_n=CONFLUENCE_TOP_N
+    )
 
     saved_charts = save_separated_charts(item, df_1y, window_data, charts_dir)
     retrace_img = f"charts/{today}/{saved_charts['retrace']}"
@@ -396,7 +532,7 @@ def analyze_index(
         )
 
     print(f"[OK] {item['symbol']} date={last_date} close={close:,.2f}, rows={len(df)}")
-    return "\n".join(lines) + "\n", alerts, confluences, close, closes
+    return "\n".join(lines) + "\n", alerts, confluence_info, close, closes
 
 
 def main():
@@ -405,19 +541,22 @@ def main():
     os.makedirs(charts_dir, exist_ok=True)
 
     all_alerts = []
-    all_confluences = []
+    summary_rows = []
+    confluence_blocks = []
     body_sections = []
     sp500_close = None
     valid_count = 0
     closes_map: dict[str, pd.Series] = {}
 
     for item in INDICES:
-        sec, alerts, confluences, close_val, closes_s = analyze_index(
+        sec, alerts, conf_info, close_val, closes_s = analyze_index(
             item, today=today, charts_dir=charts_dir
         )
         body_sections.append(sec)
         all_alerts.extend(alerts)
-        all_confluences.extend(confluences)
+        summary_rows.append(conf_info["summary_row"])
+        if conf_info["markdown"]:
+            confluence_blocks.append(conf_info["markdown"])
         if close_val is not None:
             valid_count += 1
             if closes_s is not None:
@@ -439,9 +578,17 @@ def main():
     else:
         header.append("- 今日無指數落在關鍵位 ±0.8% 警示區內")
 
-    header.extend(["", f"## 共振區摘要（3M × 1Y 價差 <= {CONFLUENCE_THRESHOLD_PCT:.1f}%）"])
-    if all_confluences:
-        header.extend(all_confluences[:12])
+    header.extend([
+        "",
+        f"## 共振區夾層總覽（3M × 1Y 價差 <= {CONFLUENCE_THRESHOLD_PCT:.1f}%）",
+        "| 指數 | 現價 | 定位狀態 | 下緣地板 | 上緣天花板 | 夾層寬度 |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        *summary_rows,
+        "",
+    ])
+
+    if confluence_blocks:
+        header.extend(confluence_blocks)
     else:
         header.append("- 今日無明顯短長線共振區")
 
