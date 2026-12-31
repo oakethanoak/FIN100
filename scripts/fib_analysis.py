@@ -2,6 +2,8 @@ import datetime as dt
 import os
 import re
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 import yfinance as yf
 
 plt.rcParams["font.sans-serif"] = [
@@ -26,6 +28,9 @@ EXT_RATIOS = [1.0, 1.272, 1.618, 2.0, 2.618]
 RETRACE_COLORS = {0.236: "#94a3b8", 0.382: "#38bdf8", 0.5: "#f59e0b", 0.618: "#ef4444", 0.786: "#a855f7"}
 EXT_COLORS = {1.0: "#059669", 1.272: "#10b981", 1.618: "#0d9488", 2.0: "#0284c7", 2.618: "#4f46e5"}
 
+ALERT_THRESHOLD_PCT = 0.8       # 收盤距關鍵位 ±0.8% 內列入警示
+CONFLUENCE_THRESHOLD_PCT = 1.0  # 3M 與 1Y 價位差距 < 1.0% 視為共振區
+
 
 def get_scalar(val) -> float:
     return float(val.iloc[0]) if hasattr(val, "iloc") else float(val)
@@ -35,7 +40,33 @@ def sanitize_filename(symbol: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", symbol)
 
 
-def calc_window_levels(sub_df):
+def calc_rsi(closes: pd.Series, period: int = 14) -> float | None:
+    delta = closes.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta.clip(upper=0.0))
+    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    if len(avg_gain) == 0 or pd.isna(avg_gain.iloc[-1]) or pd.isna(avg_loss.iloc[-1]):
+        return None
+    if avg_loss.iloc[-1] == 0:
+        return 100.0
+    rs = avg_gain.iloc[-1] / avg_loss.iloc[-1]
+    return float(100.0 - (100.0 / (1.0 + rs)))
+
+
+def calc_ma_bias(closes: pd.Series, close: float) -> dict:
+    result = {}
+    for w in (20, 60, 200):
+        if len(closes) >= w:
+            ma = float(closes.rolling(w).mean().iloc[-1])
+            bias = ((close - ma) / ma) * 100 if ma else 0.0
+            result[w] = (ma, bias)
+        else:
+            result[w] = (None, None)
+    return result
+
+
+def calc_window_levels(sub_df: pd.DataFrame) -> dict:
     high = get_scalar(sub_df["High"].max())
     low = get_scalar(sub_df["Low"].min())
     diff = high - low
@@ -48,15 +79,19 @@ def calc_window_levels(sub_df):
     }
 
 
-def find_nearest_level(close: float, window_data: dict, mode: str = "all") -> dict:
-    candidates = []
+def collect_all_levels(window_data: dict, mode: str = "all") -> list[tuple[str, str, float]]:
+    items = []
     if mode in ("all", "retrace"):
         for r, lvl in window_data["retrace"].items():
-            candidates.append(("回撤", f"{r*100:.1f}%", lvl))
+            items.append(("回撤", f"{r*100:.1f}%", lvl))
     if mode in ("all", "ext"):
         for r, lvl in window_data["ext"].items():
-            candidates.append(("擴張", f"{r:.3f}", lvl))
+            items.append(("擴張", f"{r:.3f}", lvl))
+    return items
 
+
+def find_nearest_level(close: float, window_data: dict, mode: str = "all") -> dict:
+    candidates = collect_all_levels(window_data, mode=mode)
     best_kind, best_label, best_lvl = min(candidates, key=lambda x: abs(close - x[2]))
     diff_pct = ((close - best_lvl) / best_lvl) * 100 if best_lvl else 0.0
     return {
@@ -66,6 +101,33 @@ def find_nearest_level(close: float, window_data: dict, mode: str = "all") -> di
         "diff_pct": diff_pct,
         "direction": "高於" if diff_pct >= 0 else "低於",
     }
+
+
+def find_alerts(name: str, close: float, w3: dict, w1: dict) -> list[str]:
+    alerts = []
+    for win_label, w_data in [("3M", w3), ("1Y", w1)]:
+        for kind, lbl, lvl in collect_all_levels(w_data, mode="all"):
+            diff_pct = ((close - lvl) / lvl) * 100 if lvl else 0.0
+            if abs(diff_pct) <= ALERT_THRESHOLD_PCT:
+                alerts.append(
+                    f"- **{name}**｜{win_label} {kind} {lbl}（`{lvl:,.2f}`）：收盤 `{close:,.2f}`，差距 **`{diff_pct:+.2f}%`**"
+                )
+    return alerts
+
+
+def find_confluences(name: str, w3: dict, w1: dict) -> list[str]:
+    zones = []
+    l3 = collect_all_levels(w3, mode="all")
+    l1 = collect_all_levels(w1, mode="all")
+    for k3, lbl3, v3 in l3:
+        for k1, lbl1, v1 in l1:
+            mid = (v3 + v1) / 2
+            gap_pct = abs(v3 - v1) / mid * 100 if mid else 999.0
+            if gap_pct <= CONFLUENCE_THRESHOLD_PCT:
+                zones.append(
+                    f"- **{name}**｜3M {k3} {lbl3} (`{v3:,.2f}`) × 1Y {k1} {lbl1} (`{v1:,.2f}`)｜價差 **`{gap_pct:.2f}%`**"
+                )
+    return zones
 
 
 def draw_mode_panel(ax, df_sub, levels: dict, nearest_mode: dict, title: str, mode: str):
@@ -96,7 +158,7 @@ def draw_mode_panel(ax, df_sub, levels: dict, nearest_mode: dict, title: str, mo
     ax.set_ylim(y_min - pad, y_max + pad)
 
 
-def save_separated_charts(item: dict, df, window_data: dict, charts_dir: str):
+def save_separated_charts(item: dict, df: pd.DataFrame, window_data: dict, charts_dir: str) -> dict:
     safe_sym = sanitize_filename(item["symbol"])
     close = get_scalar(df["Close"].iloc[-1])
     saved = {}
@@ -118,23 +180,49 @@ def save_separated_charts(item: dict, df, window_data: dict, charts_dir: str):
     return saved
 
 
-def analyze_index(item: dict, today: str, charts_dir: str) -> str:
-    df = yf.download(item["symbol"], period="1y", interval="1d", auto_adjust=True, progress=False)
-    if df.empty:
-        return f"### [{item['name']}]({item['url']}) (`{item['symbol']}`)\n- 無法取得資料\n"
+def format_ma_bias_line(ma_info: dict, rsi: float | None) -> str:
+    parts = []
+    for w in (20, 60, 200):
+        ma, bias = ma_info[w]
+        if ma is not None:
+            parts.append(f"{w}MA `{ma:,.2f}` (`{bias:+.2f}%`)")
+        else:
+            parts.append(f"{w}MA N/A")
+    rsi_str = f"RSI(14) `{rsi:.1f}`" if rsi is not None else "RSI(14) N/A"
+    return " / ".join(parts) + f"｜{rsi_str}"
 
-    close = get_scalar(df["Close"].iloc[-1])
-    window_data = {label: calc_window_levels(df.tail(days) if days else df) for label, days in WINDOWS}
+
+def analyze_index(item: dict, today: str, charts_dir: str) -> tuple[str, list[str], list[str]]:
+    # 抓 1y6mo 確保 200MA 與 RSI(14) 有足夠暖機 K 線，3M / 1Y 仍以尾段資料計算
+    df = yf.download(item["symbol"], period="1y6mo", interval="1d", auto_adjust=True, progress=False)
+    if df.empty:
+        msg = f"### [{item['name']}]({item['url']}) (`{item['symbol']}`)\n- 無法取得資料\n"
+        return msg, [], []
+
+    closes = df["Close"].squeeze().dropna()
+    close = float(closes.iloc[-1])
+
+    df_1y = df.tail(252)
+    window_data = {
+        label: calc_window_levels(df_1y.tail(days) if days else df_1y)
+        for label, days in WINDOWS
+    }
     w3, w1 = window_data["3M"], window_data["1Y"]
     n3, n1 = find_nearest_level(close, w3, "all"), find_nearest_level(close, w1, "all")
 
-    saved_charts = save_separated_charts(item, df, window_data, charts_dir)
+    ma_info = calc_ma_bias(closes, close)
+    rsi = calc_rsi(closes, period=14)
+
+    alerts = find_alerts(item["name"], close, w3, w1)
+    confluences = find_confluences(item["name"], w3, w1)
+
+    saved_charts = save_separated_charts(item, df_1y, window_data, charts_dir)
     retrace_img = f"charts/{today}/{saved_charts['retrace']}"
     ext_img = f"charts/{today}/{saved_charts['ext']}"
 
     lines = [
         f"### [{item['name']}]({item['url']}) (`{item['symbol']}`)",
-        f"- **最新收盤**：`{close:,.2f}`",
+        f"- **最新收盤**：`{close:,.2f}`｜**均線乖離與動能**：{format_ma_bias_line(ma_info, rsi)}",
         f"- **3M 波段**：高 `{w3['high']:,.2f}` / 低 `{w3['low']:,.2f}`｜最近位：**{n3['kind']} {n3['label']}**（`{n3['level']:,.2f}`，{n3['direction']} `{abs(n3['diff_pct']):.2f}%`）",
         f"- **1Y 波段**：高 `{w1['high']:,.2f}` / 低 `{w1['low']:,.2f}`｜最近位：**{n1['kind']} {n1['label']}**（`{n1['level']:,.2f}`，{n1['direction']} `{abs(n1['diff_pct']):.2f}%`）",
         "",
@@ -161,20 +249,53 @@ def analyze_index(item: dict, today: str, charts_dir: str) -> str:
         if n1["kind"] == "擴張" and n1["label"] == lbl:
             tags.append(f"1Y最近 {n1['diff_pct']:+.2f}%")
         lines.append(f"| 擴張目標 | {lbl} | `{w3['ext'][r]:,.2f}` | `{w1['ext'][r]:,.2f}` | {' / '.join(tags)} |")
-    return "\n".join(lines) + "\n"
+
+    return "\n".join(lines) + "\n", alerts, confluences
 
 
 def main():
     today = dt.date.today().isoformat()
     charts_dir = os.path.join("reports", "charts", today)
     os.makedirs(charts_dir, exist_ok=True)
-    sections = [f"# 全球四大指數費波那契日報（3M / 1Y 分開圖表，{today}）\n"]
+
+    all_alerts = []
+    all_confluences = []
+    body_sections = []
+
     for item in INDICES:
-        sections.append(analyze_index(item, today=today, charts_dir=charts_dir))
+        sec, alerts, confluences = analyze_index(item, today=today, charts_dir=charts_dir)
+        body_sections.append(sec)
+        all_alerts.extend(alerts)
+        all_confluences.extend(confluences)
+
+    header = [
+        f"# 全球四大指數費波那契日報（{today}）\n",
+        f"## 今日重點警示（距離關鍵位 ±{ALERT_THRESHOLD_PCT:.1f}%）",
+    ]
+    if all_alerts:
+        header.extend(all_alerts)
+    else:
+        header.append("- 今日無指數落在關鍵位 ±0.8% 警示區內")
+
+    header.extend(["", f"## 共振區摘要（3M × 1Y 價差 ≤ {CONFLUENCE_THRESHOLD_PCT:.1f}%）"])
+    if all_confluences:
+        header.extend(all_confluences[:12])
+    else:
+        header.append("- 今日無明顯短長線共振區")
+
+    header.append("\n---\n")
+    report_md = "\n".join(header) + "\n".join(body_sections)
+
     out_path = os.path.join("reports", f"{today}.md")
     with open(out_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(sections))
-    print(f"Saved {out_path}")
+        f.write(report_md)
+
+    # 同步覆蓋 README.md 作為最新日報首頁（修正相對圖片路徑）
+    readme_md = report_md.replace("](charts/", "](reports/charts/")
+    with open("README.md", "w", encoding="utf-8") as f:
+        f.write(readme_md)
+
+    print(f"Saved {out_path} and updated README.md")
 
 
 if __name__ == "__main__":
