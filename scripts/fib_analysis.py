@@ -44,6 +44,7 @@ EXT_COLORS = {
 ALERT_THRESHOLD_PCT = 0.8       # 收盤距關鍵位 ±0.8% 內列入警示
 CONFLUENCE_THRESHOLD_PCT = 1.0  # 3M 與 1Y 價位差距 <= 1.0% 視為共振區
 MIN_VALID_INDICES = 2           # 至少成功抓取 2 檔才覆蓋 README.md
+REL_DIVERGENCE_PCT = -3.0       # 相對強弱 20 日跌幅達此門檻且大盤近 20 日高檔時警示
 
 
 def get_scalar(val) -> float:
@@ -178,6 +179,80 @@ def find_confluences(name: str, w3: dict, w1: dict) -> list[str]:
     return zones
 
 
+def build_relative_strength_section(closes_map: dict[str, pd.Series]) -> tuple[str, list[str]]:
+    """
+    計算 ^SOX / ^GSPC 與 ^IXIC / ^GSPC 相對強弱、20 日變化率與背離警示。
+    """
+    base_sym = "^GSPC"
+    if base_sym not in closes_map or len(closes_map[base_sym]) < 25:
+        return "", []
+
+    base_closes = closes_map[base_sym]
+    base_20d_high = float(base_closes.tail(20).max())
+    base_latest = float(base_closes.iloc[-1])
+    base_near_high = base_latest >= base_20d_high * 0.995
+
+    pairs = [
+        ("費半相對標普", "^SOX", "^GSPC"),
+        ("那指相對標普", "^IXIC", "^GSPC"),
+    ]
+
+    rows = []
+    alerts = []
+
+    for label, num_sym, den_sym in pairs:
+        num_s = closes_map.get(num_sym)
+        den_s = closes_map.get(den_sym)
+        if num_s is None or den_s is None:
+            rows.append(f"| {label} (`{num_sym}/{den_sym}`) | N/A | N/A | N/A | 資料不足 |")
+            continue
+
+        aligned = pd.concat(
+            [num_s.rename("num"), den_s.rename("den")],
+            axis=1,
+            join="inner",
+        ).dropna()
+        if len(aligned) < 25:
+            rows.append(f"| {label} (`{num_sym}/{den_sym}`) | N/A | N/A | N/A | 資料不足 |")
+            continue
+
+        ratio = aligned["num"] / aligned["den"]
+        latest_r = float(ratio.iloc[-1])
+        prev_20d_r = float(ratio.iloc[-21])
+        chg_20d_pct = ((latest_r - prev_20d_r) / prev_20d_r * 100) if prev_20d_r else 0.0
+
+        ma20_r = float(ratio.rolling(20).mean().iloc[-1])
+        bias_20d_pct = ((latest_r - ma20_r) / ma20_r * 100) if ma20_r else 0.0
+
+        status = "中性"
+        if chg_20d_pct <= REL_DIVERGENCE_PCT and base_near_high:
+            status = "⚠️ 強弱背離"
+            alerts.append(
+                f"- **動能背離**｜{base_sym} 處於 20 日高檔，但 `{num_sym}/{den_sym}` 20 日 `{chg_20d_pct:+.2f}%`（領先指標轉弱）"
+            )
+        elif chg_20d_pct >= abs(REL_DIVERGENCE_PCT):
+            status = "強勢領漲"
+        elif chg_20d_pct <= REL_DIVERGENCE_PCT:
+            status = "明顯落後"
+        else:
+            status = "高於 20MA" if bias_20d_pct >= 0 else "低於 20MA"
+
+        rows.append(
+            f"| {label} (`{num_sym}/{den_sym}`) | `{latest_r:.4f}` | `{chg_20d_pct:+.2f}%` | `{bias_20d_pct:+.2f}%` | {status} |"
+        )
+
+    if not rows:
+        return "", []
+
+    lines = [
+        "## 板塊相對強弱（20 日動能與背離）",
+        "| 比率 | 最新比值 | 20日變化 | 20MA 乖離 | 狀態 |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+        *rows,
+    ]
+    return "\n".join(lines) + "\n", alerts
+
+
 def draw_mode_panel(ax, df_sub, levels: dict, nearest_mode: dict, title: str, mode: str):
     closes = df_sub["Close"].squeeze()
     ax.plot(df_sub.index, closes, color="#0f172a", linewidth=1.8)
@@ -255,12 +330,14 @@ def format_ma_bias_line(ma_info: dict, rsi: float | None) -> str:
     return " / ".join(parts) + f"｜{rsi_str}"
 
 
-def analyze_index(item: dict, today: str, charts_dir: str) -> tuple[str, list[str], list[str], float | None]:
+def analyze_index(
+    item: dict, today: str, charts_dir: str
+) -> tuple[str, list[str], list[str], float | None, pd.Series | None]:
     df = fetch_history(item["symbol"])
     if df.empty:
         print(f"[WARN] Failed to fetch data for {item['symbol']}")
         msg = f"### [{item['name']}]({item['url']}) (`{item['symbol']}`)\n- 無法取得資料\n"
-        return msg, [], [], None
+        return msg, [], [], None, None
 
     closes = df["Close"].squeeze().dropna()
     close = float(closes.iloc[-1])
@@ -301,88 +378,4 @@ def analyze_index(item: dict, today: str, charts_dir: str) -> tuple[str, list[st
         lbl = f"{r*100:.1f}%"
         tags = []
         if n3["kind"] == "回撤" and n3["label"] == lbl:
-            tags.append(f"3M最近 {n3['diff_pct']:+.2f}%")
-        if n1["kind"] == "回撤" and n1["label"] == lbl:
-            tags.append(f"1Y最近 {n1['diff_pct']:+.2f}%")
-        lines.append(
-            f"| 回撤支撐 | {lbl} | `{w3['retrace'][r]:,.2f}` | `{w1['retrace'][r]:,.2f}` | {' / '.join(tags)} |"
-        )
-    for r in EXT_RATIOS:
-        lbl = f"{r:.3f}"
-        tags = []
-        if n3["kind"] == "擴張" and n3["label"] == lbl:
-            tags.append(f"3M最近 {n3['diff_pct']:+.2f}%")
-        if n1["kind"] == "擴張" and n1["label"] == lbl:
-            tags.append(f"1Y最近 {n1['diff_pct']:+.2f}%")
-        lines.append(
-            f"| 擴張目標 | {lbl} | `{w3['ext'][r]:,.2f}` | `{w1['ext'][r]:,.2f}` | {' / '.join(tags)} |"
-        )
-
-    print(f"[OK] {item['symbol']} date={last_date} close={close:,.2f}, rows={len(df)}")
-    return "\n".join(lines) + "\n", alerts, confluences, close
-
-
-def main():
-    today = dt.date.today().isoformat()
-    charts_dir = os.path.join("reports", "charts", today)
-    os.makedirs(charts_dir, exist_ok=True)
-
-    all_alerts = []
-    all_confluences = []
-    body_sections = []
-    sp500_close = None
-    valid_count = 0
-
-    for item in INDICES:
-        sec, alerts, confluences, close_val = analyze_index(
-            item, today=today, charts_dir=charts_dir
-        )
-        body_sections.append(sec)
-        all_alerts.extend(alerts)
-        all_confluences.extend(confluences)
-        if close_val is not None:
-            valid_count += 1
-            if item["symbol"] == "^GSPC":
-                sp500_close = close_val
-
-    macro_md, macro_alerts = build_macro_and_vix_section(sp500_close=sp500_close)
-    all_alerts.extend(macro_alerts)
-
-    header = [
-        f"# 全球四大指數費波那契日報（{today}）\n",
-        f"## 今日重點警示（距離關鍵位 ±{ALERT_THRESHOLD_PCT:.1f}%）",
-    ]
-    if all_alerts:
-        header.extend(all_alerts)
-    else:
-        header.append("- 今日無指數落在關鍵位 ±0.8% 警示區內")
-
-    header.extend(["", f"## 共振區摘要（3M × 1Y 價差 <= {CONFLUENCE_THRESHOLD_PCT:.1f}%）"])
-    if all_confluences:
-        header.extend(all_confluences[:12])
-    else:
-        header.append("- 今日無明顯短長線共振區")
-
-    header.append("\n---\n")
-    report_md = (
-        "\n".join(header)
-        + macro_md
-        + "\n---\n\n"
-        + "\n".join(body_sections)
-    )
-
-    out_path = os.path.join("reports", f"{today}.md")
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(report_md)
-
-    if valid_count >= MIN_VALID_INDICES:
-        readme_md = report_md.replace("](charts/", "](reports/charts/")
-        with open("README.md", "w", encoding="utf-8") as f:
-            f.write(readme_md)
-        print(f"Saved {out_path} and updated README.md (valid={valid_count})")
-    else:
-        print(f"[SKIP] Saved {out_path}, but skipped README.md update (valid={valid_count} < {MIN_VALID_INDICES})")
-
-
-if __name__ == "__main__":
-    main()
+            tags.append(f"3M最近 {n3['diff_
