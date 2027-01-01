@@ -4,8 +4,12 @@ import argparse
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Optional
 
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -223,7 +227,6 @@ def select_sandwich_zones(
             elif direction == "above" and z.mid >= spot:
                 candidates.append((dist_pct(z.low), z))
 
-        # 1. 優先：回撤型共振（先 T1/T2，再全部），且在距離上限內
         if prefer_retracement:
             ret_core = [
                 (d, z)
@@ -243,14 +246,12 @@ def select_sandwich_zones(
                 d, z = min(ret_any, key=lambda x: (x[0], -x[1].score))
                 return SandwichSlot(zone=z, dist_pct=d, mode="confluence_retracement")
 
-        # 2. 次選：任一共振（含擴張），但必須在距離上限內
         near_any = [(d, z) for d, z in candidates if d <= max_dist_pct]
         if near_any:
             d, z = min(near_any, key=lambda x: (x[0], -x[1].score))
             mode = "confluence_extension" if z.kind == "extension" else "confluence_retracement"
             return SandwichSlot(zone=z, dist_pct=d, mode=mode)
 
-        # 3. 退回：單一費波那契位或均線
         fb_candidates = [
             (name, lvl, dist_pct(lvl))
             for name, lvl in fallback_levels
@@ -384,16 +385,68 @@ def analyze_index(inp: IndexReportInput, vix: Optional[float] = None, max_spread
     }
 
 
+def _safe_symbol(symbol: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in symbol)
+
+
+def plot_index_chart(report_date: str, analysis: dict, charts_dir: Path) -> Optional[Path]:
+    inp: IndexReportInput = analysis["input"]
+    closes = inp.closes
+    if not closes:
+        return None
+
+    charts_dir.mkdir(parents=True, exist_ok=True)
+    out_path = charts_dir / f"{report_date}_{_safe_symbol(inp.symbol)}.png"
+
+    fig, ax = plt.subplots(figsize=(10, 4.5), dpi=130)
+    x = list(range(len(closes)))
+    ax.plot(x, closes, label=f"{inp.symbol} Close", linewidth=1.8)
+
+    if analysis["ma20"] is not None:
+        ax.axhline(analysis["ma20"], linestyle="--", linewidth=1.0, label="20MA")
+    if analysis["ma60"] is not None:
+        ax.axhline(analysis["ma60"], linestyle=":", linewidth=1.0, label="60MA")
+
+    fl = analysis["sandwich"]["floor"]
+    ce = analysis["sandwich"]["ceiling"]
+    if fl:
+        if fl.zone.is_confluence:
+            ax.axhspan(fl.zone.low, fl.zone.high, alpha=0.18, color="green", label=f"Floor [{fl.zone.tier}]")
+        else:
+            ax.axhline(fl.zone.mid, linestyle="-.", linewidth=1.0, color="green", label=f"Floor [{fl.zone.tier}]")
+    if ce:
+        if ce.zone.is_confluence:
+            ax.axhspan(ce.zone.low, ce.zone.high, alpha=0.18, color="red", label=f"Ceiling [{ce.zone.tier}]")
+        else:
+            ax.axhline(ce.zone.mid, linestyle="-.", linewidth=1.0, color="red", label=f"Ceiling [{ce.zone.tier}]")
+
+    ax.set_title(f"{inp.name} ({inp.symbol}) - {report_date}")
+    ax.set_xlabel("Trading Days (recent)")
+    ax.set_ylabel("Level")
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="best", fontsize=8)
+
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
+    return out_path
+
+
 def _bias_str(spot: float, ma: Optional[float]) -> str:
     if ma is None or ma == 0:
         return "N/A"
     return f"{ma:,.2f} ({(spot - ma) / ma * 100.0:+.2f}%)"
 
 
-def render_report(report_date: str, analyses: list[dict], dfs: dict[str, pd.DataFrame]) -> str:
+def render_report(
+    report_date: str,
+    analyses: list[dict],
+    dfs: dict[str, pd.DataFrame],
+    chart_paths: Optional[dict[str, Path]] = None,
+) -> str:
+    chart_paths = chart_paths or {}
     lines: list[str] = [f"# 全球四大指數費波那契日報（{report_date}）", ""]
 
-    # 1. 重點警示
     lines.append("## 今日重點警示（距離關鍵位 ±0.8%）")
     has_alert = False
     for item in analyses:
@@ -406,7 +459,6 @@ def render_report(report_date: str, analyses: list[dict], dfs: dict[str, pd.Data
         lines.append("- 無")
     lines.append("")
 
-    # 2. 共振區夾層總覽
     lines.append("## 共振區夾層總覽（3M × 1Y 分級 T1–T4，含備援）")
     lines.append("| 指數 | 現價 | 地板 | 天花板 | 夾層寬度 |")
     lines.append("|---|---:|---|---|---:|")
@@ -423,7 +475,6 @@ def render_report(report_date: str, analyses: list[dict], dfs: dict[str, pd.Data
         lines.append(f"| {inp.name} | {inp.spot:,.2f} | {fl_txt} | {ce_txt} | {width_txt} |")
     lines.append("")
 
-    # 3. 宏觀溫度計
     lines.append("## 宏觀溫度計")
     lines.append("| 指標 | 最新值 | 5日變化 | 20MA 乖離 | 狀態 |")
     lines.append("|---|---:|---:|---:|---|")
@@ -440,7 +491,6 @@ def render_report(report_date: str, analyses: list[dict], dfs: dict[str, pd.Data
         lines.append(f"| {name} | {val:,.2f}{unit} | {chg_5d:+.2f}% | {bias:+.2f}% | {status} |")
     lines.append("")
 
-    # 4. VIX 隱含波動區間
     spx_item = next((a for a in analyses if a["input"].symbol == "^GSPC"), None)
     if vix_spot is not None and spx_item is not None:
         spx_spot = spx_item["input"].spot
@@ -452,7 +502,6 @@ def render_report(report_date: str, analyses: list[dict], dfs: dict[str, pd.Data
             lines.append(f"| {label} | ±{sigma*100:.2f}% | {spx_spot*(1-sigma):,.2f} | {spx_spot*(1+sigma):,.2f} |")
         lines.append("")
 
-    # 5. 板塊相對強弱
     aligned = pd.DataFrame(
         {
             "SOX": dfs["^SOX"]["Close"],
@@ -474,7 +523,6 @@ def render_report(report_date: str, analyses: list[dict], dfs: dict[str, pd.Data
             lines.append(f"| {label} | {val:.4f} | {chg_20:+.2f}% | {bias:+.2f}% | {status} |")
         lines.append("")
 
-    # 6. 四大指數明細
     for item in analyses:
         inp = item["input"]
         rsi_txt = f"{item['rsi14']:.1f}" if item["rsi14"] is not None else "N/A"
@@ -493,6 +541,9 @@ def render_report(report_date: str, analyses: list[dict], dfs: dict[str, pd.Data
         if item["zones"]:
             top_txt = "；".join(f"{z.label} [{z.tier} {z.score:.1f}分, 價差 {z.spread_pct:.2f}%]" for z in item["zones"][:5])
             lines.append(f"- 前 5 共振帶：{top_txt}")
+        chart_path = chart_paths.get(inp.symbol)
+        if chart_path is not None:
+            lines.append(f"![{inp.name}](charts/{chart_path.name})")
         lines.append("")
 
     return "\n".join(lines).strip()
@@ -507,7 +558,9 @@ def main() -> None:
 
     cache_dir = Path(args.cache_dir)
     out_dir = Path(args.out_dir)
+    charts_dir = out_dir / "charts"
     out_dir.mkdir(parents=True, exist_ok=True)
+    charts_dir.mkdir(parents=True, exist_ok=True)
 
     dfs: dict[str, pd.DataFrame] = {}
     for _, sym in INDEX_SPECS:
@@ -543,10 +596,16 @@ def main() -> None:
         analyses.append(analyze_index(inp, vix=vix_spot))
 
     report_date = max(latest_dates).strftime("%Y-%m-%d") if latest_dates else "unknown"
-    report = render_report(report_date, analyses, dfs)
+    chart_paths: dict[str, Path] = {}
+    for item in analyses:
+        p = plot_index_chart(report_date, item, charts_dir)
+        if p is not None:
+            chart_paths[item["input"].symbol] = p
+
+    report = render_report(report_date, analyses, dfs, chart_paths=chart_paths)
     out_path = out_dir / f"{report_date}.md"
     out_path.write_text(report, encoding="utf-8")
-    print(f"Wrote {out_path}")
+    print(f"Wrote {out_path} and {len(chart_paths)} charts")
 
 
 if __name__ == "__main__":
