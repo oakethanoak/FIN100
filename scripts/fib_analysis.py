@@ -1,12 +1,32 @@
 from __future__ import annotations
 
+import argparse
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterable, Optional
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
 
 RETRACEMENT_RATIOS: tuple[float, ...] = (0.236, 0.382, 0.500, 0.618, 0.786)
 EXTENSION_RATIOS: tuple[float, ...] = (1.000, 1.272, 1.618, 2.000, 2.618)
 KEY_CONFLUENCE_RATIOS: set[float] = {0.382, 0.500, 0.618, 1.618}
+
+INDEX_SPECS: list[tuple[str, str]] = [
+    ("加權股價指數", "^TWII"),
+    ("NASDAQ", "^IXIC"),
+    ("S&P 500", "^GSPC"),
+    ("費城半導體", "^SOX"),
+]
+
+MACRO_SPECS: list[tuple[str, str, str]] = [
+    ("10Y 美債殖利率", "^TNX", "%"),
+    ("美元指數", "DX-Y.NYB", ""),
+    ("VIX 恐慌指數", "^VIX", ""),
+    ("USD/TWD 匯率", "TWD=X", ""),
+]
 
 
 @dataclass
@@ -41,31 +61,12 @@ class SandwichSlot:
 
 
 @dataclass
-class MacroMetric:
-    name: str
-    value: float
-    change_5d_pct: float
-    bias_20ma_pct: float
-    status: str
-    unit: str = ""
-
-
-@dataclass
-class RelativeStrengthMetric:
-    name: str
-    ratio: float
-    change_20d_pct: float
-    bias_20ma_pct: float
-    status: str
-
-
-@dataclass
 class IndexReportInput:
     name: str
     symbol: str
     spot: float
     as_of_date: str
-    closes: list[float]                 # 由舊到新排列，至少 20 根；有 200+ 根可算完整 MA
+    closes: list[float]
     high_3m: float
     low_3m: float
     high_1y: float
@@ -76,7 +77,7 @@ class IndexReportInput:
 def calc_sma(values: list[float], period: int) -> Optional[float]:
     if len(values) < period or period <= 0:
         return None
-    return sum(values[-period:]) / period
+    return float(sum(values[-period:]) / period)
 
 
 def calc_rsi(values: list[float], period: int = 14) -> Optional[float]:
@@ -93,14 +94,10 @@ def calc_rsi(values: list[float], period: int = 14) -> Optional[float]:
     if avg_loss == 0:
         return 100.0 if avg_gain > 0 else 50.0
     rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
+    return float(100.0 - (100.0 / (1.0 + rs)))
 
 
-def build_fib_levels(
-    timeframe: str,
-    swing_high: float,
-    swing_low: float,
-) -> list[FibLevel]:
+def build_fib_levels(timeframe: str, swing_high: float, swing_low: float) -> list[FibLevel]:
     span = swing_high - swing_low
     if span <= 0:
         return []
@@ -166,7 +163,9 @@ def score_confluence(
     final_score = min(tier_cap, round(base_score + bonus, 2))
 
     kind = lvl_3m.kind if same_kind else "mixed"
-    label = f"3M {lvl_3m.ratio * 100:.1f}% × 1Y {lvl_1y.ratio * 100:.1f}%"
+    kind_3m_zh = "回撤" if lvl_3m.kind == "retracement" else "擴張"
+    kind_1y_zh = "回撤" if lvl_1y.kind == "retracement" else "擴張"
+    label = f"3M {kind_3m_zh} {lvl_3m.ratio*100:.1f}% × 1Y {kind_1y_zh} {lvl_1y.ratio*100:.1f}%"
 
     return ConfluenceZone(
         low=min(lvl_3m.price, lvl_1y.price),
@@ -190,15 +189,9 @@ def build_confluence_zones(
     zones: list[ConfluenceZone] = []
     for l3 in levels_3m:
         for l1 in levels_1y:
-            zone = score_confluence(
-                l3,
-                l1,
-                spot=spot,
-                max_spread_pct=max_spread_pct,
-                spread_mode=spread_mode,
-            )
-            if zone is not None:
-                zones.append(zone)
+            z = score_confluence(l3, l1, spot=spot, max_spread_pct=max_spread_pct, spread_mode=spread_mode)
+            if z is not None:
+                zones.append(z)
     zones.sort(key=lambda z: (-z.score, z.spread_pct, abs(z.mid - spot)))
     return zones
 
@@ -230,7 +223,7 @@ def select_sandwich_zones(
             elif direction == "above" and z.mid >= spot:
                 candidates.append((dist_pct(z.low), z))
 
-        # 1. 優先：回撤型共振且在距離上限內（先看 T1/T2，再看全部）
+        # 1. 優先：回撤型共振（先 T1/T2，再全部），且在距離上限內
         if prefer_retracement:
             ret_core = [
                 (d, z)
@@ -250,7 +243,7 @@ def select_sandwich_zones(
                 d, z = min(ret_any, key=lambda x: (x[0], -x[1].score))
                 return SandwichSlot(zone=z, dist_pct=d, mode="confluence_retracement")
 
-        # 2. 次選：任一共振（含擴張）但必須在距離上限內
+        # 2. 次選：任一共振（含擴張），但必須在距離上限內
         near_any = [(d, z) for d, z in candidates if d <= max_dist_pct]
         if near_any:
             d, z = min(near_any, key=lambda x: (x[0], -x[1].score))
@@ -277,45 +270,82 @@ def select_sandwich_zones(
                 label=name,
                 is_confluence=False,
             )
-            return SandwichSlot(
-                zone=fb_zone,
-                dist_pct=d,
-                mode="fallback" if near_fb else "fallback_far",
-            )
+            return SandwichSlot(zone=fb_zone, dist_pct=d, mode="fallback" if near_fb else "fallback_far")
 
         return None
 
     return {"floor": pick("below"), "ceiling": pick("above")}
 
 
-def calc_vix_implied_bands(spot: float, vix: float) -> list[tuple[str, float, float, float]]:
-    horizons = [
-        ("單日 (1D)", 1.0 / 252.0),
-        ("單週 (1W)", 5.0 / 252.0),
-        ("單月 (1M)", 21.0 / 252.0),
-    ]
-    rows: list[tuple[str, float, float, float]] = []
-    for label, frac in horizons:
-        sigma_pct = (vix / 100.0) * math.sqrt(frac)
-        rows.append((label, sigma_pct * 100.0, spot * (1.0 - sigma_pct), spot * (1.0 + sigma_pct)))
-    return rows
+def _normalize_yf_close(raw: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    if raw is None or raw.empty:
+        return pd.DataFrame(columns=["High", "Low", "Close"])
+    df = raw.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        if symbol in df.columns.get_level_values(-1):
+            df = df.xs(symbol, axis=1, level=-1)
+        elif symbol in df.columns.get_level_values(0):
+            df = df[symbol]
+        else:
+            df.columns = df.columns.get_level_values(0)
+    cols = [c for c in ["High", "Low", "Close"] if c in df.columns]
+    df = df[cols].copy()
+    df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    for c in cols:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df.dropna(subset=["Close"])
 
 
-def analyze_index(
-    inp: IndexReportInput,
-    vix: Optional[float] = None,
-    max_spread_pct: float = 2.0,
-    spread_mode: str = "mid",
-) -> dict:
+def fetch_symbol_cached(symbol: str, cache_dir: Path, force_refresh: bool = False) -> pd.DataFrame:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in symbol) + ".csv"
+    path = cache_dir / safe
+
+    cached = pd.DataFrame()
+    if path.exists() and not force_refresh:
+        cached = pd.read_csv(path, index_col=0, parse_dates=True)
+        cached.index = pd.to_datetime(cached.index).tz_localize(None).normalize()
+        cached = cached.sort_index()
+
+    try:
+        period = "2y" if (cached.empty or force_refresh) else "15d"
+        raw = yf.download(tickers=symbol, period=period, auto_adjust=True, progress=False, threads=False)
+        fresh = _normalize_yf_close(raw, symbol)
+        if not fresh.empty:
+            merged = pd.concat([cached, fresh]) if not cached.empty else fresh
+            merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+            merged.to_csv(path)
+            return merged
+    except Exception:
+        if not cached.empty:
+            return cached
+        raise
+    return cached
+
+
+def _calc_atr_pct(df: pd.DataFrame, period: int = 14) -> Optional[float]:
+    if len(df) < period + 1 or not {"High", "Low", "Close"}.issubset(df.columns):
+        return None
+    tr = pd.concat(
+        [
+            df["High"] - df["Low"],
+            (df["High"] - df["Close"].shift(1)).abs(),
+            (df["Low"] - df["Close"].shift(1)).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    atr = tr.rolling(period).mean().iloc[-1]
+    close = df["Close"].iloc[-1]
+    if pd.isna(atr) or close <= 0:
+        return None
+    return float(atr / close)
+
+
+def analyze_index(inp: IndexReportInput, vix: Optional[float] = None, max_spread_pct: float = 2.0) -> dict:
     levels_3m = build_fib_levels("3M", inp.high_3m, inp.low_3m)
     levels_1y = build_fib_levels("1Y", inp.high_1y, inp.low_1y)
-    zones = build_confluence_zones(
-        levels_3m,
-        levels_1y,
-        spot=inp.spot,
-        max_spread_pct=max_spread_pct,
-        spread_mode=spread_mode,
-    )
+    zones = build_confluence_zones(levels_3m, levels_1y, spot=inp.spot, max_spread_pct=max_spread_pct)
 
     ma20 = calc_sma(inp.closes, 20)
     ma60 = calc_sma(inp.closes, 60)
@@ -323,17 +353,16 @@ def analyze_index(
     rsi14 = calc_rsi(inp.closes, 14)
 
     fallback_levels: list[tuple[str, float]] = [
-        (f"{lvl.timeframe} {lvl.kind[:3]} {lvl.ratio * 100:.1f}%", lvl.price)
+        (f"{lvl.timeframe} {'回撤' if lvl.kind == 'retracement' else '擴張'} {lvl.ratio*100:.1f}%", lvl.price)
         for lvl in (levels_3m + levels_1y)
     ]
     for label, val in [("20MA", ma20), ("60MA", ma60), ("200MA", ma200)]:
         if val is not None:
             fallback_levels.append((label, val))
 
-    max_dist = effective_max_dist(inp.atr_pct, vix)
-    sandwich = select_sandwich_zones(inp.spot, zones, fallback_levels, max_dist_pct=max_dist)
+    sandwich = select_sandwich_zones(inp.spot, zones, fallback_levels, max_dist_pct=effective_max_dist(inp.atr_pct, vix))
 
-    alerts: list[tuple[str, str, float, float, float]] = []
+    alerts = []
     for lvl in levels_3m + levels_1y:
         if lvl.price > 0:
             diff_pct = (inp.spot - lvl.price) / lvl.price * 100.0
@@ -355,38 +384,29 @@ def analyze_index(
     }
 
 
-def _fmt_bias(spot: float, ma: Optional[float]) -> str:
-    if ma is None:
+def _bias_str(spot: float, ma: Optional[float]) -> str:
+    if ma is None or ma == 0:
         return "N/A"
-    pct = (spot - ma) / ma * 100.0
-    return f"{ma:,.2f} ({pct:+.2f}%)"
+    return f"{ma:,.2f} ({(spot - ma) / ma * 100.0:+.2f}%)"
 
 
-def render_daily_report(
-    report_date: str,
-    analyses: list[dict],
-    macros: Iterable[MacroMetric] = (),
-    rel_strength: Iterable[RelativeStrengthMetric] = (),
-    vix_spot: Optional[float] = None,
-    spx_spot: Optional[float] = None,
-) -> str:
+def render_report(report_date: str, analyses: list[dict], dfs: dict[str, pd.DataFrame]) -> str:
     lines: list[str] = [f"# 全球四大指數費波那契日報（{report_date}）", ""]
 
+    # 1. 重點警示
     lines.append("## 今日重點警示（距離關鍵位 ±0.8%）")
-    any_alert = False
+    has_alert = False
     for item in analyses:
         inp: IndexReportInput = item["input"]
         for tf, kind, ratio, price, diff_pct in item["alerts"]:
-            any_alert = True
+            has_alert = True
             kind_zh = "回撤" if kind == "retracement" else "擴張"
-            lines.append(
-                f"- {inp.name}｜{tf} {kind_zh} {ratio * 100:.1f}%（{price:,.2f}）："
-                f"收盤 {inp.spot:,.2f}，差距 {diff_pct:+.2f}%"
-            )
-    if not any_alert:
+            lines.append(f"- {inp.name}｜{tf} {kind_zh} {ratio*100:.1f}%（{price:,.2f}）：收盤 {inp.spot:,.2f}，差距 {diff_pct:+.2f}%")
+    if not has_alert:
         lines.append("- 無")
     lines.append("")
 
+    # 2. 共振區夾層總覽
     lines.append("## 共振區夾層總覽（3M × 1Y 分級 T1–T4，含備援）")
     lines.append("| 指數 | 現價 | 地板 | 天花板 | 夾層寬度 |")
     lines.append("|---|---:|---|---|---:|")
@@ -397,99 +417,137 @@ def render_daily_report(
         fl_txt = f"{fl.zone.low:,.2f}–{fl.zone.high:,.2f} [{fl.zone.tier}]" if fl else "—"
         ce_txt = f"{ce.zone.low:,.2f}–{ce.zone.high:,.2f} [{ce.zone.tier}]" if ce else "—"
         if fl and ce and fl.zone.is_confluence and ce.zone.is_confluence and fl.zone.high > 0:
-            width_pct = (ce.zone.low - fl.zone.high) / fl.zone.high * 100.0
-            width_txt = f"{width_pct:.2f}%"
+            width_txt = f"{(ce.zone.low - fl.zone.high) / fl.zone.high * 100.0:.2f}%"
         else:
             width_txt = "—"
         lines.append(f"| {inp.name} | {inp.spot:,.2f} | {fl_txt} | {ce_txt} | {width_txt} |")
     lines.append("")
 
-    macro_list = list(macros)
-    if macro_list:
-        lines.append("## 宏觀溫度計")
-        lines.append("| 指標 | 最新值 | 5日變化 | 20MA 乖離 | 狀態 |")
-        lines.append("|---|---:|---:|---:|---|")
-        for m in macro_list:
-            lines.append(
-                f"| {m.name} | {m.value:,.2f}{m.unit} | {m.change_5d_pct:+.2f}% | "
-                f"{m.bias_20ma_pct:+.2f}% | {m.status} |"
-            )
-        lines.append("")
+    # 3. 宏觀溫度計
+    lines.append("## 宏觀溫度計")
+    lines.append("| 指標 | 最新值 | 5日變化 | 20MA 乖離 | 狀態 |")
+    lines.append("|---|---:|---:|---:|---|")
+    vix_spot: Optional[float] = None
+    for name, sym, unit in MACRO_SPECS:
+        s = dfs[sym]["Close"].dropna()
+        val = float(s.iloc[-1])
+        if sym == "^VIX":
+            vix_spot = val
+        chg_5d = float((s.iloc[-1] - s.iloc[-6]) / s.iloc[-6] * 100.0) if len(s) > 5 and s.iloc[-6] != 0 else 0.0
+        ma20 = float(s.rolling(20).mean().iloc[-1]) if len(s) >= 20 else val
+        bias = float((val - ma20) / ma20 * 100.0) if ma20 != 0 else 0.0
+        status = "高於 20MA" if bias > 1.0 else ("低於 20MA" if bias < -1.0 else "中性")
+        lines.append(f"| {name} | {val:,.2f}{unit} | {chg_5d:+.2f}% | {bias:+.2f}% | {status} |")
+    lines.append("")
 
-    if vix_spot is not None and spx_spot is not None:
-        lines.append(f"## VIX 隱含波動區間（S&P 500 {spx_spot:,.2f}、VIX {vix_spot:.2f}）")
+    # 4. VIX 隱含波動區間
+    spx_item = next((a for a in analyses if a["input"].symbol == "^GSPC"), None)
+    if vix_spot is not None and spx_item is not None:
+        spx_spot = spx_item["input"].spot
+        lines.append(f"## VIX 隱含波動區間（以 S&P 500 {spx_spot:,.2f}、VIX {vix_spot:.2f} 估算）")
         lines.append("| 週期 | 預期幅度 (±1σ) | 下緣支撐 | 上緣壓力 |")
         lines.append("|---|---:|---:|---:|")
-        for label, sigma_pct, lo, hi in calc_vix_implied_bands(spx_spot, vix_spot):
-            lines.append(f"| {label} | ±{sigma_pct:.2f}% | {lo:,.2f} | {hi:,.2f} |")
+        for label, frac in [("單日 (1D)", 1 / 252), ("單週 (1W)", 5 / 252), ("單月 (1M)", 21 / 252)]:
+            sigma = (vix_spot / 100.0) * math.sqrt(frac)
+            lines.append(f"| {label} | ±{sigma*100:.2f}% | {spx_spot*(1-sigma):,.2f} | {spx_spot*(1+sigma):,.2f} |")
         lines.append("")
 
-    rs_list = list(rel_strength)
-    if rs_list:
-        lines.append("## 板塊相對強弱")
+    # 5. 板塊相對強弱
+    aligned = pd.DataFrame(
+        {
+            "SOX": dfs["^SOX"]["Close"],
+            "IXIC": dfs["^IXIC"]["Close"],
+            "GSPC": dfs["^GSPC"]["Close"],
+        }
+    ).sort_index().ffill(limit=3).dropna()
+    if not aligned.empty:
+        lines.append("## 板塊相對強弱（20 日動能與背離）")
         lines.append("| 比率 | 最新比值 | 20日變化 | 20MA 乖離 | 狀態 |")
         lines.append("|---|---:|---:|---:|---|")
-        for r in rs_list:
-            lines.append(
-                f"| {r.name} | {r.ratio:.4f} | {r.change_20d_pct:+.2f}% | "
-                f"{r.bias_20ma_pct:+.2f}% | {r.status} |"
-            )
+        for label, col in [("費半相對標普 (^SOX/^GSPC)", "SOX"), ("那指相對標普 (^IXIC/^GSPC)", "IXIC")]:
+            ratio_s = (aligned[col] / aligned["GSPC"]).replace([np.inf, -np.inf], np.nan).dropna()
+            val = float(ratio_s.iloc[-1])
+            chg_20 = float((ratio_s.iloc[-1] - ratio_s.iloc[-21]) / ratio_s.iloc[-21] * 100.0) if len(ratio_s) > 20 and ratio_s.iloc[-21] != 0 else 0.0
+            ma20 = float(ratio_s.rolling(20).mean().iloc[-1]) if len(ratio_s) >= 20 else val
+            bias = float((val - ma20) / ma20 * 100.0) if ma20 != 0 else 0.0
+            status = "高於 20MA" if bias > 0.5 else ("低於 20MA" if bias < -0.5 else "中性")
+            lines.append(f"| {label} | {val:.4f} | {chg_20:+.2f}% | {bias:+.2f}% | {status} |")
         lines.append("")
 
+    # 6. 四大指數明細
     for item in analyses:
         inp = item["input"]
         rsi_txt = f"{item['rsi14']:.1f}" if item["rsi14"] is not None else "N/A"
         lines.append(f"## {inp.name} ({inp.symbol})")
         lines.append(
             f"- 最新收盤：{inp.spot:,.2f}（資料日 {inp.as_of_date}）｜"
-            f"20MA {_fmt_bias(inp.spot, item['ma20'])} / "
-            f"60MA {_fmt_bias(inp.spot, item['ma60'])} / "
-            f"200MA {_fmt_bias(inp.spot, item['ma200'])}｜RSI(14) {rsi_txt}"
+            f"20MA {_bias_str(inp.spot, item['ma20'])} / "
+            f"60MA {_bias_str(inp.spot, item['ma60'])} / "
+            f"200MA {_bias_str(inp.spot, item['ma200'])}｜RSI(14) {rsi_txt}"
         )
         fl = item["sandwich"]["floor"]
         ce = item["sandwich"]["ceiling"]
-        fl_desc = (
-            f"{fl.zone.low:,.2f}–{fl.zone.high:,.2f} ({fl.zone.label}, {fl.zone.tier}, {fl.mode})"
-            if fl
-            else "無"
-        )
-        ce_desc = (
-            f"{ce.zone.low:,.2f}–{ce.zone.high:,.2f} ({ce.zone.label}, {ce.zone.tier}, {ce.mode})"
-            if ce
-            else "無"
-        )
-        lines.append(f"- 夾層定位：地板 {fl_desc} ← [現價 {inp.spot:,.2f}] → 天花板 {ce_desc}")
-        top_zones = item["zones"][:5]
-        if top_zones:
-            z_txt = "；".join(
-                f"{z.label} [{z.tier} {z.score:.1f}分, 價差 {z.spread_pct:.2f}%]"
-                for z in top_zones
-            )
-            lines.append(f"- 前 5 共振帶：{z_txt}")
+        fl_txt = f"{fl.zone.low:,.2f}–{fl.zone.high:,.2f} ({fl.zone.label}, {fl.zone.tier}, {fl.mode})" if fl else "無"
+        ce_txt = f"{ce.zone.low:,.2f}–{ce.zone.high:,.2f} ({ce.zone.label}, {ce.zone.tier}, {ce.mode})" if ce else "無"
+        lines.append(f"- 夾層定位：地板 {fl_txt} ← [現價 {inp.spot:,.2f}] → 天花板 {ce_txt}")
+        if item["zones"]:
+            top_txt = "；".join(f"{z.label} [{z.tier} {z.score:.1f}分, 價差 {z.spread_pct:.2f}%]" for z in item["zones"][:5])
+            lines.append(f"- 前 5 共振帶：{top_txt}")
         lines.append("")
 
     return "\n".join(lines).strip()
 
 
-if __name__ == "__main__":
-    sox = IndexReportInput(
-        name="費城半導體",
-        symbol="^SOX",
-        spot=9339.92,
-        as_of_date="2026-12-31",
-        closes=[11112.94] * 140 + [10195.07] * 40 + [9480.30] * 19 + [9339.92],
-        high_3m=13349.96,
-        low_3m=8129.24,
-        high_1y=14655.29,
-        low_1y=7082.65,
-        atr_pct=0.032,
-    )
-    sox_analysis = analyze_index(sox, vix=17.69)
-    print(
-        render_daily_report(
-            report_date="2027-01-01",
-            analyses=[sox_analysis],
-            vix_spot=17.69,
-            spx_spot=7265.61,
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cache-dir", default="data/cache")
+    parser.add_argument("--out-dir", default="reports")
+    parser.add_argument("--force-refresh", action="store_true")
+    args = parser.parse_args()
+
+    cache_dir = Path(args.cache_dir)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    dfs: dict[str, pd.DataFrame] = {}
+    for _, sym in INDEX_SPECS:
+        dfs[sym] = fetch_symbol_cached(sym, cache_dir, force_refresh=args.force_refresh)
+    for _, sym, _ in MACRO_SPECS:
+        dfs[sym] = fetch_symbol_cached(sym, cache_dir, force_refresh=args.force_refresh)
+
+    vix_s = dfs["^VIX"]["Close"].dropna()
+    vix_spot = float(vix_s.iloc[-1]) if not vix_s.empty else None
+
+    analyses: list[dict] = []
+    latest_dates: list[pd.Timestamp] = []
+    for name, sym in INDEX_SPECS:
+        df = dfs[sym]
+        closes = df["Close"].dropna()
+        last_dt = closes.index[-1]
+        latest_dates.append(last_dt)
+        win_3m = df.iloc[-63:] if len(df) >= 63 else df
+        win_1y = df.iloc[-252:] if len(df) >= 252 else df
+
+        inp = IndexReportInput(
+            name=name,
+            symbol=sym,
+            spot=float(closes.iloc[-1]),
+            as_of_date=last_dt.strftime("%Y-%m-%d"),
+            closes=[float(x) for x in closes.tail(260).tolist()],
+            high_3m=float(win_3m["High"].max() if "High" in win_3m else win_3m["Close"].max()),
+            low_3m=float(win_3m["Low"].min() if "Low" in win_3m else win_3m["Close"].min()),
+            high_1y=float(win_1y["High"].max() if "High" in win_1y else win_1y["Close"].max()),
+            low_1y=float(win_1y["Low"].min() if "Low" in win_1y else win_1y["Close"].min()),
+            atr_pct=_calc_atr_pct(df),
         )
-    )
+        analyses.append(analyze_index(inp, vix=vix_spot))
+
+    report_date = max(latest_dates).strftime("%Y-%m-%d") if latest_dates else "unknown"
+    report = render_report(report_date, analyses, dfs)
+    out_path = out_dir / f"{report_date}.md"
+    out_path.write_text(report, encoding="utf-8")
+    print(f"Wrote {out_path}")
+
+
+if __name__ == "__main__":
+    main()
